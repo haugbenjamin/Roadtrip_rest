@@ -168,6 +168,12 @@ st.markdown(
 .pause .h {font-weight: 700; color: #FF7A59; font-size: .9rem;}
 .drive {color: #7A7F93; font-size: .85rem; margin: 2px 0 10px 22px; border-left: 3px dotted #C9CCD6;
   padding-left: 12px;}
+.summary {background: white; border-radius: 16px; padding: 14px 18px; margin-bottom: 10px;
+  box-shadow: 0 2px 12px rgba(45,49,66,.08); border: 1px solid #FFE3D3;}
+.summary .route {font-weight: 700; font-size: 1.05rem; color: #2D3142; margin-bottom: 6px;}
+.summary .arrow {color: #FF7A59; margin: 0 6px;}
+.summary .chips span {display: inline-block; background: #FFF1E6; color: #5C4033; font-size: .8rem;
+  padding: 3px 10px; border-radius: 99px; margin: 3px 6px 3px 0;}
 .footer {color: #9A9FB0; font-size: .78rem; margin-top: 30px; text-align: center;}
 .stats {display: grid; grid-template-columns: repeat(5, 1fr); gap: 12px; margin-bottom: 8px;}
 .legend span {display: inline-block; margin: 3px 6px 3px 0; padding: 4px 11px; border-radius: 99px;
@@ -546,13 +552,29 @@ def nav_link(lat, lon) -> str:
     return f"https://www.google.com/maps/dir/?api=1&destination={lat:.6f},{lon:.6f}"
 
 
+def place_link(name: str, lat, lon, addr: str = "") -> str:
+    """Google-Maps-Ortsseite (Fotos, Bewertungen, Öffnungszeiten) statt nur einer Markierung.
+    Gesucht wird der Name rund um die Koordinaten, damit der richtige Ort erscheint."""
+    if not isinstance(name, str) or "ohne Namen" in name:
+        return f"https://www.google.com/maps/search/?api=1&query={lat:.6f},{lon:.6f}"
+    q = name if not isinstance(addr, str) or not addr else f"{name}, {addr}"
+    return (f"https://www.google.com/maps/search/{urllib.parse.quote(q)}"
+            f"/@{lat:.6f},{lon:.6f},16z")
+
+
+def gm_links(name, lat, lon, addr="", sep=" · ") -> str:
+    return (f'<a href="{html.escape(place_link(name, lat, lon, addr))}" target="_blank">'
+            f'⭐ Bilder &amp; Bewertungen</a>{sep}'
+            f'<a href="{nav_link(lat, lon)}" target="_blank">🧭 Route</a>')
+
+
 def spot_card(r, eta: dt.datetime | None, wiki: dict | None) -> str:
     c = CATEGORIES[r.kat]
     e = html.escape
     chips = "".join(f"<span>{e(x)}</span>" for x in r.chips)
     desc = r.desc
     img = ""
-    links = [f'<a href="{nav_link(r.lat, r.lon)}" target="_blank">🧭 Navigation</a>']
+    links = [gm_links(r["name"], r.lat, r.lon, r.addr, sep="")]
     if wiki:
         desc = desc or wiki.get("extract", "")
         if wiki.get("image"):
@@ -619,7 +641,7 @@ def make_map(route, df, pauses, start, end):
             popup = (f"<b>{c['emoji']} {html.escape(r.name)}</b><br>{c['label']}<br>"
                      f"km {r.route_km:.0f} · {fmt_dur(r.drive_s)} · ≈{r.detour_km:.1f} km Umweg<br>"
                      + "<br>".join(html.escape(x) for x in r.chips[:5])
-                     + f'<br><a href="{nav_link(r.lat, r.lon)}" target="_blank">🧭 Navigation</a>')
+                     + "<br>" + gm_links(r.name, r.lat, r.lon, r.addr, sep="<br>"))
             folium.Marker([r.lat, r.lon], icon=pin(c["emoji"], "white", 30, c["color"]),
                           tooltip=f"{c['emoji']} {r.name} · km {r.route_km:.0f}",
                           popup=folium.Popup(popup, max_width=260)).add_to(cluster)
@@ -630,7 +652,7 @@ def make_map(route, df, pauses, start, end):
                       popup=folium.Popup(
                           f"<b>Pause {i}</b><br>{c['emoji']} {html.escape(p['name'])}<br>"
                           f"km {p.route_km:.0f} · nach {fmt_dur(p.drive_s)}<br>"
-                          f'<a href="{nav_link(p.lat, p.lon)}" target="_blank">🧭 Navigation</a>',
+                          + gm_links(p["name"], p.lat, p.lon, p.addr, sep="<br>"),
                           max_width=260), z_index_offset=1000).add_to(m)
     # Handy: Ein-Finger-Wischen scrollt die Seite, Karte mit zwei Fingern bewegen/zoomen
     js = ("(function w(n){if(!window.L||!L.Browser.mobile||n>100)return;"
@@ -657,31 +679,64 @@ Spielplätze, Tierparks, Freizeitparks, Badeseen &amp; mehr. Live aus OpenStreet
 )
 
 now = dt.datetime.now(TZ)
-with st.form("trip"):
-    c1, c2 = st.columns(2)
-    start_q = c1.text_input("🏠 Start", placeholder="z. B. München Hbf oder Hauptstraße 1, Köln")
-    end_q = c2.text_input("🏁 Reiseziel", placeholder="z. B. Gardasee, Italien")
-    c3, c4, c7 = st.columns([1, 1, 2.4])
-    dep_date = c3.date_input("📅 Abfahrt", value=now.date(), format="DD.MM.YYYY")
-    dep_time = c4.time_input("🕗 Uhrzeit", value=dt.time(8, 0), step=900)
-    kid_lo, kid_hi = c7.slider(
-        "👧🧒 Alter der Kinder (jüngstes bis ältestes)", 0, 16, (1, 8), format="%d J.",
-        help="0 = Baby. Passt die Auswahl an: z. B. Wickeltische nur bei Kindern bis 3, "
-             "Minigolf ab 5, Kletterwald ab 6 Jahren.")
-    c5, c6 = st.columns(2)
-    radius_km = c5.slider("↔️ Max. Entfernung von der Route", 1, 15, 5, format="%d km")
-    pause_every = c6.slider("⏸️ Pause etwa alle", 45, 240, 120, step=15, format="%d min")
-    with st.expander("🎛️ Was soll angezeigt werden?", expanded=False):
-        cats = st.multiselect(
-            "Kategorien (Unpassendes fürs Kinderalter wird automatisch weggelassen)",
-            options=list(CATEGORIES),
-            default=DEFAULT_CATS,
-            format_func=lambda k: f"{CATEGORIES[k]['emoji']} {CATEGORIES[k]['label']}",
-        )
-        o1, o2 = st.columns(2)
-        only_named = o1.toggle("Nur Orte mit Namen (übersichtlicher)", value=True)
-        pause_len = o2.slider("Dauer je Pause", 10, 120, 30, step=5, format="%d min")
-    submitted = st.form_submit_button("🔍 Route & Spots finden", type="primary", width="stretch")
+P = st.session_state.setdefault("params", dict(
+    start="", end="", date=now.date(), time=dt.time(8, 0), kids=(1, 8), radius=5,
+    pause_every=120, cats=list(DEFAULT_CATS), only_named=True, pause_len=30))
+
+
+def _unlock():
+    st.session_state.locked = False
+
+
+submitted = False
+if st.session_state.get("locked") and st.session_state.get("result"):
+    # Eingaben gesperrt: nichts kann sich beim Scrollen verstellen
+    k = P["kids"]
+    kids_txt = f"{k[0]} J." if k[0] == k[1] else f"{k[0]}–{k[1]} J."
+    st.markdown(
+        f'''<div class="summary"><div class="route">🏠 {html.escape(P["start"])}
+<span class="arrow">→</span> 🏁 {html.escape(P["end"])}</div>
+<div class="chips"><span>📅 {P["date"]:%d.%m.%Y} · {P["time"]:%H:%M}</span>
+<span>👧🧒 {kids_txt}</span><span>↔️ bis {P["radius"]} km</span>
+<span>⏸️ alle {P["pause_every"]} min · {P["pause_len"]} min</span>
+<span>🎛️ {len(P["cats"])} Kategorien</span></div></div>'''.replace("\n", " "),
+        unsafe_allow_html=True)
+    st.button("✏️ Eingaben bearbeiten", on_click=_unlock, width="stretch")
+else:
+    with st.form("trip"):
+        c1, c2 = st.columns(2)
+        start_q = c1.text_input("🏠 Start", value=P["start"],
+                                placeholder="z. B. München Hbf oder Hauptstraße 1, Köln")
+        end_q = c2.text_input("🏁 Reiseziel", value=P["end"], placeholder="z. B. Gardasee, Italien")
+        c3, c4, c7 = st.columns([1, 1, 2.4])
+        dep_date = c3.date_input("📅 Abfahrt", value=P["date"], format="DD.MM.YYYY")
+        dep_time = c4.time_input("🕗 Uhrzeit", value=P["time"], step=900)
+        kid_lo, kid_hi = c7.slider(
+            "👧🧒 Alter der Kinder (jüngstes bis ältestes)", 0, 16, P["kids"], format="%d J.",
+            help="0 = Baby. Passt die Auswahl an: z. B. Wickeltische nur bei Kindern bis 3, "
+                 "Minigolf ab 5, Kletterwald ab 6 Jahren.")
+        c5, c6 = st.columns(2)
+        radius_km = c5.slider("↔️ Max. Entfernung von der Route", 1, 15, P["radius"], format="%d km")
+        pause_every = c6.slider("⏸️ Pause etwa alle", 45, 240, P["pause_every"], step=15,
+                                format="%d min")
+        with st.expander("🎛️ Was soll angezeigt werden?", expanded=False):
+            cats = st.pills(
+                "Kategorien antippen (Unpassendes fürs Kinderalter wird automatisch weggelassen)",
+                options=list(CATEGORIES), selection_mode="multi", default=P["cats"],
+                format_func=lambda k: f"{CATEGORIES[k]['emoji']} {CATEGORIES[k]['label']}",
+            ) or []
+            o1, o2 = st.columns(2)
+            only_named = o1.toggle("Nur Orte mit Namen (übersichtlicher)", value=P["only_named"])
+            pause_len = o2.slider("Dauer je Pause", 10, 120, P["pause_len"], step=5, format="%d min")
+        submitted = st.form_submit_button("💾 Speichern & Spots finden", type="primary",
+                                          width="stretch")
+    if submitted:
+        P.update(start=start_q.strip(), end=end_q.strip(), date=dep_date, time=dep_time,
+                 kids=(kid_lo, kid_hi), radius=radius_km, pause_every=pause_every,
+                 cats=list(cats), only_named=only_named, pause_len=pause_len)
+    if st.session_state.get("result"):
+        st.caption("Nach dem Speichern werden die Eingaben gesperrt, damit sich beim Scrollen "
+                   "nichts verstellt. Über „✏️ Eingaben bearbeiten“ kannst du sie wieder ändern.")
 
 if submitted:
     if not start_q or not end_q:
@@ -746,6 +801,8 @@ if submitted:
         pause_every=pause_every, pause_len=pause_len, radius=radius_km,
         kids=(kid_lo, kid_hi), age_hidden=age_hidden,
     )
+    st.session_state.locked = True
+    st.rerun()
 
 res = st.session_state.get("result")
 if not res:
@@ -799,10 +856,11 @@ def eta_for(drive_s: float) -> dt.datetime:
     return departure + dt.timedelta(seconds=drive_s + before * res["pause_len"] * 60)
 
 
-tab_map, tab_plan, tab_list, tab_export = st.tabs(
-    ["🗺️ Karte", "⏸️ Pausenplan", "📋 Alle Spots", "📥 Export"])
+VIEWS = ["🗺️ Karte", "⏸️ Pausenplan", "📋 Alle Spots", "📥 Export"]
+view = st.segmented_control("Ansicht", VIEWS, default=VIEWS[0], key="view",
+                            label_visibility="collapsed") or VIEWS[0]
 
-with tab_map:
+if view == VIEWS[0]:
     st.caption(f"🏠 {res['a'][2]}  →  🏁 {res['b'][2]}")
     fmap, center, zoom = make_map(route, df, pauses, res["a"], res["b"])
     st_folium(fmap, center=center, zoom=zoom, height=540, use_container_width=True,
@@ -814,7 +872,7 @@ with tab_map:
             f'{CATEGORIES[k]["emoji"]} {CATEGORIES[k]["label"]}: {v}</span>'
             for k, v in counts.items()) + "</div>", unsafe_allow_html=True)
 
-with tab_plan:
+if view == VIEWS[1]:
     st.markdown(f"**Vorschlag:** etwa alle {res['pause_every']} Minuten eine Pause an einem "
                 "möglichst spannenden Ort mit wenig Umweg. Die Uhrzeiten enthalten die Pausen.")
     last_s, last_km = 0.0, 0.0
@@ -837,29 +895,35 @@ with tab_plan:
                 for r in alt.nlargest(6, "score").sort_values("route_km").itertuples():
                     c = CATEGORIES[r.kat]
                     st.markdown(f"{c['emoji']} **{r.name}** · {c['label']} · km {r.route_km:.0f} · "
-                                f"≈ {r.detour_km:.1f} km Umweg · [Navigation]({nav_link(r.lat, r.lon)})")
+                                f"≈ {r.detour_km:.1f} km Umweg · "
+                                f"[⭐ Bilder & Bewertungen]({place_link(r.name, r.lat, r.lon, r.addr)})"
+                                f" · [🧭 Route]({nav_link(r.lat, r.lon)})")
         last_s, last_km = p.drive_s, p.route_km
     st.markdown(f'<div class="drive">🚗 {route["distance"] / 1000 - last_km:.0f} km · '
                 f'{fmt_dur(route["duration"] - last_s)} Fahrt</div>', unsafe_allow_html=True)
     st.markdown(f'<div class="pause"><div class="h">🏁 Ankunft ca. {arrival:%H:%M} Uhr</div>'
                 f'{html.escape(res["b"][2])}</div>', unsafe_allow_html=True)
 
-with tab_list:
+if view == VIEWS[2]:
     if df.empty:
         st.info("Keine Spots gefunden. Vergrößere die Entfernung zur Route oder wähle mehr Kategorien.")
     else:
-        f1, f2, f3, f4 = st.columns([2, 1.2, 1.2, 1.4])
-        show_cats = f1.multiselect(
-            "Kategorien filtern", options=sorted(df.kat.unique(), key=MATCH_ORDER.index),
-            default=sorted(df.kat.unique(), key=MATCH_ORDER.index),
-            format_func=lambda k: f"{CATEGORIES[k]['emoji']} {CATEGORIES[k]['label']}")
+        found = sorted(df.kat.unique(), key=MATCH_ORDER.index)
+        show_cats = st.pills(
+            "Kategorien filtern (antippen zum Ein-/Ausblenden)", options=found,
+            selection_mode="multi", default=found, key=f"flt-{len(df)}-{'-'.join(found)}",
+            format_func=lambda k: f"{CATEGORIES[k]['emoji']} {CATEGORIES[k]['label']}") or []
+        sort = st.segmented_control(
+            "Sortierung", ["Entlang der Route", "Empfehlung", "Wenigster Umweg"],
+            default="Entlang der Route") or "Entlang der Route"
+        more = st.expander("🔧 Weitere Filter: Umweg, Streckenabschnitt, Suche")
+        f2, f4 = more.columns(2)
         max_det = f2.slider("Max. Umweg", 0.5, float(max(1.0, math.ceil(df.detour_km.max()))),
                             float(max(1.0, math.ceil(df.detour_km.max()))), step=0.5,
                             format="%.1f km")
-        sort = f3.selectbox("Sortierung", ["Entlang der Route", "Empfehlung", "Wenigster Umweg"])
         query = f4.text_input("Suche", placeholder="Name, Ort …")
         total_km = int(math.ceil(route["distance"] / 1000))
-        km_lo, km_hi = st.slider(
+        km_lo, km_hi = more.slider(
             "Streckenabschnitt (km) – Spots direkt am Startort sind standardmäßig ausgeblendet",
             0, total_km, (min(20, total_km // 10), total_km))
         flt = df[df.kat.isin(show_cats) & (df.detour_km <= max_det)
@@ -882,21 +946,24 @@ with tab_list:
         if pages > 1:
             st.caption(f"Seite {page} von {pages}")
 
-with tab_export:
+if view == VIEWS[3]:
     if df.empty:
         st.info("Nichts zu exportieren.")
     else:
         out = df.assign(
             Kategorie=df.kat.map(lambda c: CATEGORIES[c]["label"]),
             Ausstattung=df.chips.map(" | ".join),
+            Google=[place_link(n, a, b, ad) for n, a, b, ad in zip(df.name, df.lat, df.lon, df.addr)],
             Navigation=[nav_link(a, b) for a, b in zip(df.lat, df.lon)],
             Fahrzeit=df.drive_s.map(fmt_dur),
         )[["name", "Kategorie", "route_km", "Fahrzeit", "off_km", "detour_km", "addr",
-           "Ausstattung", "website", "Navigation", "lat", "lon"]].rename(columns={
+           "Ausstattung", "website", "Google", "Navigation", "lat", "lon"]].rename(columns={
                "name": "Name", "route_km": "km ab Start", "off_km": "Abstand zur Route (km)",
                "detour_km": "Umweg ca. (km)", "addr": "Adresse", "website": "Website"})
         st.dataframe(out.round(1), width="stretch", hide_index=True, height=420,
-                     column_config={"Navigation": st.column_config.LinkColumn(display_text="🧭 öffnen"),
+                     column_config={"Navigation": st.column_config.LinkColumn(display_text="🧭 Route"),
+                                    "Google": st.column_config.LinkColumn(
+                                        "Google Maps", display_text="⭐ Bewertungen"),
                                     "Website": st.column_config.LinkColumn()})
         st.download_button("⬇️ Als CSV herunterladen (z. B. für Excel)",
                            out.to_csv(index=False, sep=";").encode("utf-8-sig"),
