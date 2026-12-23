@@ -14,6 +14,7 @@ from __future__ import annotations
 import datetime as dt
 import html
 import math
+import re
 import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -128,6 +129,47 @@ CATEGORIES: dict[str, dict] = {
 MATCH_ORDER = ["kids_restaurant", "changing", "theme_park", "zoo", "indoor_play", "climbing",
                "water", "minigolf", "playground", "museum", "picnic", "services"]
 DEFAULT_CATS = list(CATEGORIES)  # das Kinderalter sortiert Unpassendes aus
+
+# Eigene Suchbegriffe (➕): bekannte Wörter → OSM-Tags, zusätzlich immer Suche im Namen
+CUSTOM_TAGS = {
+    "eis": [("amenity", "ice_cream")],
+    "eisdiele": [("amenity", "ice_cream")],
+    "bäckerei": [("shop", "bakery")],
+    "bauernhof": [("tourism", "farm"), ("shop", "farm")],
+    "hofladen": [("shop", "farm")],
+    "aussichtspunkt": [("tourism", "viewpoint")],
+    "burg": [("historic", "castle")],
+    "schloss": [("historic", "castle")],
+    "wasserfall": [("waterway", "waterfall")],
+    "höhle": [("natural", "cave_entrance")],
+    "sommerrodelbahn": [("attraction", "summer_toboggan")],
+    "bowling": [("leisure", "bowling_alley")],
+    "eislaufen": [("leisure", "ice_rink")],
+    "skatepark": [("sport", "skateboard")],
+    "trampolin": [("sport", "trampoline")],
+}
+NAME_KEYS = ("amenity", "leisure", "tourism", "shop", "attraction", "historic", "sport", "natural")
+
+
+def clean_term(text: str) -> str:
+    """Nur Buchstaben, Ziffern, Leerzeichen und Bindestrich (sicher für die Abfrage)."""
+    return " ".join(re.sub(r"[^\w \-]", " ", text).split())[:40]
+
+
+def register_custom(term: str) -> str:
+    low = term.lower()
+    tags = CUSTOM_TAGS.get(low, [])
+    key = f"x:{low}"
+    CATEGORIES[key] = {
+        "ages": (0, 16), "label": term, "emoji": "✨", "color": "#B5179E", "prio": 6,
+        "filters": [f'["{k}"="{v}"]' for k, v in tags]
+        + [f'[~"^({"|".join(NAME_KEYS)})$"~"."]["name"~"{low}",i]'],
+        "match": lambda t: any(t.get(k) == v for k, v in tags)
+        or (low in t.get("name", "").lower() and any(k in t for k in NAME_KEYS)),
+    }
+    if key not in MATCH_ORDER:
+        MATCH_ORDER.insert(0, key)
+    return key
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Styling
@@ -317,6 +359,9 @@ def fetch_chunk(poly: tuple, radius: int, cats: tuple, offset: int = 0) -> list:
         r = min(radius, CATEGORIES[c].get("max_radius", radius))
         for f in CATEGORIES[c]["filters"]:
             parts.append(f"nwr{f}(around:{r},{polystr});")
+    # Ortschaften mitladen, damit Google-Links den richtigen Ort finden
+    parts.append(f'node["place"~"^(city|town|village|suburb|hamlet)$"]'
+                 f"(around:{max(radius, 5000)},{polystr});")
     q = f"[out:json][timeout:100];({''.join(parts)});out center tags;"
     els = overpass(q, offset)
     _CACHE[key] = (time.time(), els)
@@ -470,8 +515,19 @@ def fmt_dur(seconds: float) -> str:
     return f"{m // 60}:{m % 60:02d} h" if m >= 60 else f"{m} min"
 
 
+def nearest_town(lat, lon, places) -> str:
+    if not places:
+        return ""
+    k = math.cos(math.radians(lat))
+    best = min(places, key=lambda p: (p[0] - lat) ** 2 + ((p[1] - lon) * k) ** 2)
+    far = math.hypot(best[0] - lat, (best[1] - lon) * k) * 111
+    return best[2] if far <= 5 else ""
+
+
 def build_spots(elements, cats, route, only_named):
     rows, seen = [], set()
+    places = [(el["lat"], el["lon"], el["tags"]["name"]) for el in elements
+              if el["type"] == "node" and "place" in el.get("tags", {}) and "name" in el["tags"]]
     for el in elements:
         key = (el["type"], el["id"])
         if key in seen:
@@ -491,10 +547,15 @@ def build_spots(elements, cats, route, only_named):
         if lat is None:
             continue
         chips, desc = describe(tags, cat)
+        addr = address(tags)
+        if not (tags.get("addr:city") or tags.get("addr:place")):
+            town = nearest_town(lat, lon, places)
+            if town and town not in addr:
+                addr = ", ".join(x for x in [addr, town] if x)
         rows.append({
             "osm": f"{el['type']}/{el['id']}", "name": name, "kat": cat,
             "lat": lat, "lon": lon, "chips": chips, "desc": desc,
-            "addr": address(tags),
+            "addr": addr,
             "website": tags.get("website") or tags.get("contact:website") or tags.get("url"),
             "phone": tags.get("phone") or tags.get("contact:phone"),
             "wikipedia": tags.get("wikipedia"),
@@ -548,24 +609,34 @@ def plan_pauses(df: pd.DataFrame, total_s: float, every_min: int, max_detour: fl
 # ──────────────────────────────────────────────────────────────────────────────
 
 
-def nav_link(lat, lon) -> str:
-    return f"https://www.google.com/maps/dir/?api=1&destination={lat:.6f},{lon:.6f}"
-
-
-def place_link(name: str, lat, lon, addr: str = "") -> str:
-    """Google-Maps-Ortsseite (Fotos, Bewertungen, Öffnungszeiten) statt nur einer Markierung.
-    Gesucht wird der Name rund um die Koordinaten, damit der richtige Ort erscheint."""
+def place_query(name, addr="") -> str | None:
+    """Suchtext für Google (Name + Adresse/Ortschaft); None bei Orten ohne Namen."""
     if not isinstance(name, str) or "ohne Namen" in name:
+        return None
+    return f"{name}, {addr}" if isinstance(addr, str) and addr else name
+
+
+def nav_link(name, lat, lon, addr="") -> str:
+    """Navigation direkt zum benannten Ort. Ohne Name oder Ortsangabe zu den Koordinaten,
+    damit Google nicht zu einem gleichnamigen Ort anderswo führt."""
+    q = place_query(name, addr) if addr else None
+    dest = urllib.parse.quote(q) if q else f"{lat:.6f},{lon:.6f}"
+    return f"https://www.google.com/maps/dir/?api=1&destination={dest}"
+
+
+def place_link(name, lat, lon, addr="") -> str:
+    """Google-Maps-Ortsseite (Fotos, Bewertungen, Öffnungszeiten), gesucht rund um den Standort."""
+    q = place_query(name, addr)
+    if not q:
         return f"https://www.google.com/maps/search/?api=1&query={lat:.6f},{lon:.6f}"
-    q = name if not isinstance(addr, str) or not addr else f"{name}, {addr}"
     return (f"https://www.google.com/maps/search/{urllib.parse.quote(q)}"
-            f"/@{lat:.6f},{lon:.6f},16z")
+            f"/@{lat:.6f},{lon:.6f},17z")
 
 
 def gm_links(name, lat, lon, addr="", sep=" · ") -> str:
     return (f'<a href="{html.escape(place_link(name, lat, lon, addr))}" target="_blank">'
             f'⭐ Bilder &amp; Bewertungen</a>{sep}'
-            f'<a href="{nav_link(lat, lon)}" target="_blank">🧭 Route</a>')
+            f'<a href="{html.escape(nav_link(name, lat, lon, addr))}" target="_blank">🧭 Route</a>')
 
 
 def spot_card(r, eta: dt.datetime | None, wiki: dict | None) -> str:
@@ -681,86 +752,109 @@ Spielplätze, Tierparks, Freizeitparks, Badeseen &amp; mehr. Live aus OpenStreet
 now = dt.datetime.now(TZ)
 P = st.session_state.setdefault("params", dict(
     start="", end="", date=now.date(), time=dt.time(8, 0), kids=(1, 8), radius=5,
-    pause_every=120, cats=list(DEFAULT_CATS), only_named=True, pause_len=30))
+    pause_every=120, cats=list(DEFAULT_CATS), only_named=True, pause_len=30, custom=[]))
+for term in P["custom"]:
+    register_custom(term)
 
+# Nach dem Speichern bleiben alle Eingaben sichtbar, aber gesperrt (auch während der Suche)
+locked = st.session_state.get("locked", False)
+searching = st.session_state.get("searching", False)
 
-def _unlock():
-    st.session_state.locked = False
+if msg := st.session_state.pop("error", None):
+    st.error(msg)
 
+with st.form("trip", enter_to_submit=False):
+    c1, c2 = st.columns(2)
+    start_q = c1.text_input("🏠 Start", value=P["start"], disabled=locked,
+                            placeholder="z. B. München Hbf oder Hauptstraße 1, Köln")
+    end_q = c2.text_input("🏁 Reiseziel", value=P["end"], disabled=locked,
+                          placeholder="z. B. Gardasee, Italien")
+    c3, c4, c7 = st.columns([1, 1, 2.4])
+    dep_date = c3.date_input("📅 Abfahrt", value=P["date"], format="DD.MM.YYYY", disabled=locked)
+    dep_time = c4.time_input("🕗 Uhrzeit", value=P["time"], step=900, disabled=locked)
+    kid_lo, kid_hi = c7.slider(
+        "👧🧒 Alter der Kinder (jüngstes bis ältestes)", 0, 16, P["kids"], format="%d J.",
+        disabled=locked,
+        help="0 = Baby. Passt die Auswahl an: z. B. Wickeltische nur bei Kindern bis 3, "
+             "Minigolf ab 5, Kletterwald ab 6 Jahren.")
+    c5, c6 = st.columns(2)
+    radius_km = c5.slider("↔️ Max. Entfernung von der Route", 1, 15, P["radius"], format="%d km",
+                          disabled=locked)
+    pause_every = c6.slider("⏸️ Pause etwa alle", 45, 240, P["pause_every"], step=15,
+                            format="%d min", disabled=locked)
+    with st.expander("🎛️ Was soll angezeigt werden?", expanded=False):
+        cats = st.pills(
+            "Kategorien antippen (Unpassendes fürs Kinderalter wird automatisch weggelassen)",
+            options=list(CATEGORIES), selection_mode="multi", default=P["cats"], disabled=locked,
+            format_func=lambda k: f"{CATEGORIES[k]['emoji']} {CATEGORIES[k]['label']}",
+        ) or []
+        x1, x2 = st.columns([4, 1], vertical_alignment="bottom")
+        new_term = x1.text_input("Eigenes hinzufügen", disabled=locked,
+                                 key=f"term-{len(P['custom'])}",
+                                 placeholder="z. B. Eisdiele, Bauernhof, Barfußpfad")
+        add = x2.form_submit_button("➕ Hinzufügen", width="stretch", disabled=locked)
+        o1, o2 = st.columns(2)
+        only_named = o1.toggle("Nur Orte mit Namen (übersichtlicher)", value=P["only_named"],
+                               disabled=locked)
+        pause_len = o2.slider("Dauer je Pause", 10, 120, P["pause_len"], step=5,
+                              format="%d min", disabled=locked)
+    label = ("⏳ Suche läuft …" if searching else
+             "✏️ Eingaben bearbeiten" if locked else "💾 Speichern & Spots finden")
+    clicked = st.form_submit_button(label, type="secondary" if locked else "primary",
+                                    width="stretch", disabled=searching)
 
-submitted = False
-if st.session_state.get("locked") and st.session_state.get("result"):
-    # Eingaben gesperrt: nichts kann sich beim Scrollen verstellen
-    k = P["kids"]
-    kids_txt = f"{k[0]} J." if k[0] == k[1] else f"{k[0]}–{k[1]} J."
-    st.markdown(
-        f'''<div class="summary"><div class="route">🏠 {html.escape(P["start"])}
-<span class="arrow">→</span> 🏁 {html.escape(P["end"])}</div>
-<div class="chips"><span>📅 {P["date"]:%d.%m.%Y} · {P["time"]:%H:%M}</span>
-<span>👧🧒 {kids_txt}</span><span>↔️ bis {P["radius"]} km</span>
-<span>⏸️ alle {P["pause_every"]} min · {P["pause_len"]} min</span>
-<span>🎛️ {len(P["cats"])} Kategorien</span></div></div>'''.replace("\n", " "),
-        unsafe_allow_html=True)
-    st.button("✏️ Eingaben bearbeiten", on_click=_unlock, width="stretch")
-else:
-    with st.form("trip"):
-        c1, c2 = st.columns(2)
-        start_q = c1.text_input("🏠 Start", value=P["start"],
-                                placeholder="z. B. München Hbf oder Hauptstraße 1, Köln")
-        end_q = c2.text_input("🏁 Reiseziel", value=P["end"], placeholder="z. B. Gardasee, Italien")
-        c3, c4, c7 = st.columns([1, 1, 2.4])
-        dep_date = c3.date_input("📅 Abfahrt", value=P["date"], format="DD.MM.YYYY")
-        dep_time = c4.time_input("🕗 Uhrzeit", value=P["time"], step=900)
-        kid_lo, kid_hi = c7.slider(
-            "👧🧒 Alter der Kinder (jüngstes bis ältestes)", 0, 16, P["kids"], format="%d J.",
-            help="0 = Baby. Passt die Auswahl an: z. B. Wickeltische nur bei Kindern bis 3, "
-                 "Minigolf ab 5, Kletterwald ab 6 Jahren.")
-        c5, c6 = st.columns(2)
-        radius_km = c5.slider("↔️ Max. Entfernung von der Route", 1, 15, P["radius"], format="%d km")
-        pause_every = c6.slider("⏸️ Pause etwa alle", 45, 240, P["pause_every"], step=15,
-                                format="%d min")
-        with st.expander("🎛️ Was soll angezeigt werden?", expanded=False):
-            cats = st.pills(
-                "Kategorien antippen (Unpassendes fürs Kinderalter wird automatisch weggelassen)",
-                options=list(CATEGORIES), selection_mode="multi", default=P["cats"],
-                format_func=lambda k: f"{CATEGORIES[k]['emoji']} {CATEGORIES[k]['label']}",
-            ) or []
-            o1, o2 = st.columns(2)
-            only_named = o1.toggle("Nur Orte mit Namen (übersichtlicher)", value=P["only_named"])
-            pause_len = o2.slider("Dauer je Pause", 10, 120, P["pause_len"], step=5, format="%d min")
-        submitted = st.form_submit_button("💾 Speichern & Spots finden", type="primary",
-                                          width="stretch")
-    if submitted:
-        P.update(start=start_q.strip(), end=end_q.strip(), date=dep_date, time=dep_time,
-                 kids=(kid_lo, kid_hi), radius=radius_km, pause_every=pause_every,
-                 cats=list(cats), only_named=only_named, pause_len=pause_len)
-    if st.session_state.get("result"):
-        st.caption("Nach dem Speichern werden die Eingaben gesperrt, damit sich beim Scrollen "
-                   "nichts verstellt. Über „✏️ Eingaben bearbeiten“ kannst du sie wieder ändern.")
+values = dict(start=start_q.strip(), end=end_q.strip(), date=dep_date, time=dep_time,
+              kids=(kid_lo, kid_hi), radius=radius_km, pause_every=pause_every,
+              cats=list(cats), only_named=only_named, pause_len=pause_len)
 
-if submitted:
-    if not start_q or not end_q:
+if not locked and add:
+    term = clean_term(new_term)
+    if len(term) >= 3:
+        P.update(values)
+        key = register_custom(term)
+        if term.lower() not in [t.lower() for t in P["custom"]]:
+            P["custom"].append(term)
+        if key not in P["cats"]:
+            P["cats"].append(key)
+        st.rerun()
+    st.warning("Bitte mindestens 3 Buchstaben eingeben.")
+
+if clicked:
+    if locked:
+        st.session_state.locked = False
+        st.rerun()
+    P.update(values)
+    if not P["start"] or not P["end"]:
         st.warning("Bitte Start und Reiseziel eingeben.")
         st.stop()
-    cats, age_hidden = cats_for_age(cats, kid_lo, kid_hi)
-    if not cats:
+    if not cats_for_age(P["cats"], *P["kids"])[0]:
         st.warning("Für dieses Alter passt keine der gewählten Kategorien – bitte mehr auswählen.")
         st.stop()
+    st.session_state.update(locked=True, searching=True, result=None)
+    st.rerun()
+
+
+def abort(message: str):
+    """Suche abbrechen: Eingaben wieder freigeben und Fehler anzeigen."""
+    st.session_state.update(locked=False, searching=False, error=message)
+    st.rerun()
+
+
+if searching:
+    kid_lo, kid_hi = P["kids"]
+    cats, age_hidden = cats_for_age(P["cats"], kid_lo, kid_hi)
+    radius_km = P["radius"]
     with st.status("Plane eure Reise …", expanded=True) as status:
         st.write("📍 Suche Start und Ziel …")
-        a = geocode(start_q.strip())
-        b = geocode(end_q.strip())
+        a = geocode(P["start"])
+        b = geocode(P["end"])
         if not a or not b:
-            status.update(label="Ort nicht gefunden", state="error")
-            st.error(f"Konnte „{start_q if not a else end_q}“ nicht finden. Bitte genauer angeben.")
-            st.stop()
+            abort(f"Konnte „{P['start'] if not a else P['end']}“ nicht finden. Bitte genauer angeben.")
         st.write("🛣️ Berechne die Route …")
         try:
             route = get_route(a[:2], b[:2])
         except Exception as ex:  # noqa: BLE001
-            status.update(label="Route nicht berechenbar", state="error")
-            st.error(f"Routenberechnung fehlgeschlagen: {ex}")
-            st.stop()
+            abort(f"Routenberechnung fehlgeschlagen: {ex}")
 
         st.write(f"🎈 Suche Spots entlang von {route['distance'] / 1000:.0f} km …")
         idx = downsample_idx(route["cum_d"], 2000)
@@ -783,7 +877,7 @@ if submitted:
         _chunk_cache().update(_CACHE)
         bar.empty()
 
-        df = build_spots(elements, cats, route, only_named)
+        df = build_spots(elements, cats, route, P["only_named"])
         if not df.empty:
             fits = pd.Series([spot_fits_age(a_, b_, kid_lo, kid_hi)
                               for a_, b_ in zip(df.min_age, df.max_age)], index=df.index)
@@ -797,11 +891,11 @@ if submitted:
 
     st.session_state.result = dict(
         a=a, b=b, route=route, df=df, wiki=wiki, failed=failed, n_chunks=len(chunks),
-        departure=dt.datetime.combine(dep_date, dep_time, tzinfo=TZ),
-        pause_every=pause_every, pause_len=pause_len, radius=radius_km,
+        departure=dt.datetime.combine(P["date"], P["time"], tzinfo=TZ),
+        pause_every=P["pause_every"], pause_len=P["pause_len"], radius=radius_km,
         kids=(kid_lo, kid_hi), age_hidden=age_hidden,
     )
-    st.session_state.locked = True
+    st.session_state.searching = False
     st.rerun()
 
 res = st.session_state.get("result")
@@ -856,11 +950,10 @@ def eta_for(drive_s: float) -> dt.datetime:
     return departure + dt.timedelta(seconds=drive_s + before * res["pause_len"] * 60)
 
 
-VIEWS = ["🗺️ Karte", "⏸️ Pausenplan", "📋 Alle Spots", "📥 Export"]
-view = st.segmented_control("Ansicht", VIEWS, default=VIEWS[0], key="view",
-                            label_visibility="collapsed") or VIEWS[0]
+tab_map, tab_plan, tab_list, tab_export = st.tabs(
+    ["🗺️ Karte", "⏸️ Pausenplan", "📋 Alle Spots", "📥 Export"])
 
-if view == VIEWS[0]:
+with tab_map:
     st.caption(f"🏠 {res['a'][2]}  →  🏁 {res['b'][2]}")
     fmap, center, zoom = make_map(route, df, pauses, res["a"], res["b"])
     st_folium(fmap, center=center, zoom=zoom, height=540, use_container_width=True,
@@ -872,7 +965,7 @@ if view == VIEWS[0]:
             f'{CATEGORIES[k]["emoji"]} {CATEGORIES[k]["label"]}: {v}</span>'
             for k, v in counts.items()) + "</div>", unsafe_allow_html=True)
 
-if view == VIEWS[1]:
+with tab_plan:
     st.markdown(f"**Vorschlag:** etwa alle {res['pause_every']} Minuten eine Pause an einem "
                 "möglichst spannenden Ort mit wenig Umweg. Die Uhrzeiten enthalten die Pausen.")
     last_s, last_km = 0.0, 0.0
@@ -897,14 +990,15 @@ if view == VIEWS[1]:
                     st.markdown(f"{c['emoji']} **{r.name}** · {c['label']} · km {r.route_km:.0f} · "
                                 f"≈ {r.detour_km:.1f} km Umweg · "
                                 f"[⭐ Bilder & Bewertungen]({place_link(r.name, r.lat, r.lon, r.addr)})"
-                                f" · [🧭 Route]({nav_link(r.lat, r.lon)})")
+                                f" · [🧭 Route]({nav_link(r.name, r.lat, r.lon, r.addr)})")
         last_s, last_km = p.drive_s, p.route_km
     st.markdown(f'<div class="drive">🚗 {route["distance"] / 1000 - last_km:.0f} km · '
                 f'{fmt_dur(route["duration"] - last_s)} Fahrt</div>', unsafe_allow_html=True)
     st.markdown(f'<div class="pause"><div class="h">🏁 Ankunft ca. {arrival:%H:%M} Uhr</div>'
                 f'{html.escape(res["b"][2])}</div>', unsafe_allow_html=True)
 
-if view == VIEWS[2]:
+@st.fragment
+def spot_list():
     if df.empty:
         st.info("Keine Spots gefunden. Vergrößere die Entfernung zur Route oder wähle mehr Kategorien.")
     else:
@@ -924,8 +1018,8 @@ if view == VIEWS[2]:
         query = f4.text_input("Suche", placeholder="Name, Ort …")
         total_km = int(math.ceil(route["distance"] / 1000))
         km_lo, km_hi = more.slider(
-            "Streckenabschnitt (km) – Spots direkt am Startort sind standardmäßig ausgeblendet",
-            0, total_km, (min(20, total_km // 10), total_km))
+            "Streckenabschnitt (km)",
+            0, total_km, (0, total_km))
         flt = df[df.kat.isin(show_cats) & (df.detour_km <= max_det)
                  & df.route_km.between(km_lo, km_hi)]
         if query:
@@ -946,7 +1040,11 @@ if view == VIEWS[2]:
         if pages > 1:
             st.caption(f"Seite {page} von {pages}")
 
-if view == VIEWS[3]:
+
+with tab_list:
+    spot_list()
+
+with tab_export:
     if df.empty:
         st.info("Nichts zu exportieren.")
     else:
@@ -954,7 +1052,7 @@ if view == VIEWS[3]:
             Kategorie=df.kat.map(lambda c: CATEGORIES[c]["label"]),
             Ausstattung=df.chips.map(" | ".join),
             Google=[place_link(n, a, b, ad) for n, a, b, ad in zip(df.name, df.lat, df.lon, df.addr)],
-            Navigation=[nav_link(a, b) for a, b in zip(df.lat, df.lon)],
+            Navigation=[nav_link(n, a, b, ad) for n, a, b, ad in zip(df.name, df.lat, df.lon, df.addr)],
             Fahrzeit=df.drive_s.map(fmt_dur),
         )[["name", "Kategorie", "route_km", "Fahrzeit", "off_km", "detour_km", "addr",
            "Ausstattung", "website", "Google", "Navigation", "lat", "lon"]].rename(columns={
